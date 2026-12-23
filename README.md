@@ -1,3 +1,5 @@
+![platformd](docs/platformd-logo.png)
+
 # platformd-secretd
 
 platformd-secretd is a Secret Service provider for Linux user sessions. It
