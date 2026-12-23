@@ -146,7 +146,6 @@ static void probe_caller_identity(void) {
 
 #define SECRETS_NAME "org.freedesktop.secrets"
 #define SVC_PATH     "/org/freedesktop/secrets"
-#define COLL_PATH    "/org/freedesktop/secrets/collection/default"
 #define IF_COLL      "org.freedesktop.Secret.Collection"
 #define IF_ITEM      "org.freedesktop.Secret.Item"
 #define IF_SVC       "org.freedesktop.Secret.Service"
@@ -165,10 +164,31 @@ static bool provider_running(sd_bus *bus) {
         return has;
 }
 
+static int read_default_collection(sd_bus *bus, sd_bus_message **reply, const char **collection) {
+        _cleanup_(sd_bus_error_free) sd_bus_error error = SD_BUS_ERROR_NULL;
+        int r;
+
+        r = sd_bus_call_method(bus, SECRETS_NAME, SVC_PATH, IF_SVC, "ReadAlias", &error, reply, "s", "default");
+        if (r < 0) {
+                fprintf(stderr, "secretctl: %s\n", error.message ? error.message : strerror(-r));
+                return r;
+        }
+        if (sd_bus_message_read(*reply, "o", collection) <= 0 || sd_bus_message_at_end(*reply, true) <= 0) {
+                fprintf(stderr, "secretctl: invalid default collection reply\n");
+                return -EBADMSG;
+        }
+        if (streq(*collection, "/")) {
+                fprintf(stderr, "secretctl: no default collection is configured\n");
+                return -ENOENT;
+        }
+        return 0;
+}
+
 static int cmd_list(void) {
         _cleanup_(sd_bus_flush_close_unrefp) sd_bus *bus = NULL;
         _cleanup_(sd_bus_error_free) sd_bus_error error = SD_BUS_ERROR_NULL;
-        _cleanup_(sd_bus_message_unrefp) sd_bus_message *items = NULL;
+        _cleanup_(sd_bus_message_unrefp) sd_bus_message *alias = NULL, *items = NULL;
+        const char *collection;
         int r, locked = 0, count = 0;
 
         if (sd_bus_open_user(&bus) < 0) {
@@ -180,11 +200,13 @@ static int cmd_list(void) {
                 return EXIT_SUCCESS;
         }
 
-        (void) sd_bus_get_property_trivial(bus, SECRETS_NAME, COLL_PATH, IF_COLL,
+        if (read_default_collection(bus, &alias, &collection) < 0)
+                return EXIT_FAILURE;
+        (void) sd_bus_get_property_trivial(bus, SECRETS_NAME, collection, IF_COLL,
                                            "Locked", NULL, 'b', &locked);
         printf("default collection (%s):\n", locked ? "locked" : "unlocked");
 
-        r = sd_bus_get_property(bus, SECRETS_NAME, COLL_PATH, IF_COLL, "Items", &error, &items, "ao");
+        r = sd_bus_get_property(bus, SECRETS_NAME, collection, IF_COLL, "Items", &error, &items, "ao");
         if (r < 0) {
                 fprintf(stderr, "secretctl: %s\n", error.message ? error.message : strerror(-r));
                 return EXIT_FAILURE;
@@ -219,7 +241,7 @@ static int cmd_list(void) {
         return EXIT_SUCCESS;
 }
 
-static int read_handled_objects(sd_bus_message *message) {
+static int read_handled_objects(sd_bus_message *message, const char *collection) {
         const char *path;
         unsigned count = 0;
         bool handled = false;
@@ -230,7 +252,7 @@ static int read_handled_objects(sd_bus_message *message) {
         while ((r = sd_bus_message_read(message, "o", &path)) > 0) {
                 if (++count > 65536U + 4097U)
                         return -E2BIG;
-                handled |= streq(path, COLL_PATH);
+                handled |= streq(path, collection);
         }
         if (r < 0 || (r = sd_bus_message_exit_container(message)) < 0)
                 return r;
@@ -254,7 +276,7 @@ static int call_before(sd_bus *bus, sd_bus_message *request, uint64_t deadline,
         return remaining > 0 ? sd_bus_call(bus, request, remaining, error, reply) : -ETIMEDOUT;
 }
 
-struct prompt_wait { bool done; int dismissed; int handled; };
+struct prompt_wait { const char *collection; bool done; int dismissed; int handled; };
 
 static int on_prompt_completed(sd_bus_message *m, void *userdata, sd_bus_error *e) {
         struct prompt_wait *w = userdata;
@@ -264,7 +286,7 @@ static int on_prompt_completed(sd_bus_message *m, void *userdata, sd_bus_error *
         if (sd_bus_message_read(m, "b", &w->dismissed) <= 0 ||
             sd_bus_message_enter_container(m, 'v', "ao") <= 0)
                 return 0;
-        w->handled = read_handled_objects(m);
+        w->handled = read_handled_objects(m, w->collection);
         if (sd_bus_message_exit_container(m) < 0 || sd_bus_message_at_end(m, true) <= 0)
                 w->handled = -EBADMSG;
         return 0;
@@ -273,7 +295,8 @@ static int on_prompt_completed(sd_bus_message *m, void *userdata, sd_bus_error *
 static int lock_or_unlock(const char *method) {
         _cleanup_(sd_bus_flush_close_unrefp) sd_bus *bus = NULL;
         _cleanup_(sd_bus_error_free) sd_bus_error error = SD_BUS_ERROR_NULL;
-        _cleanup_(sd_bus_message_unrefp) sd_bus_message *req = NULL, *reply = NULL;
+        _cleanup_(sd_bus_message_unrefp) sd_bus_message *alias = NULL, *req = NULL, *reply = NULL;
+        const char *collection;
         struct timespec now;
         uint64_t deadline;
         int r, handled, locked;
@@ -286,13 +309,15 @@ static int lock_or_unlock(const char *method) {
                 fprintf(stderr, "secretctl: no Secret Service provider is running\n");
                 return EXIT_FAILURE;
         }
+        if (read_default_collection(bus, &alias, &collection) < 0)
+                return EXIT_FAILURE;
         if (clock_gettime(CLOCK_MONOTONIC, &now) < 0)
                 return EXIT_FAILURE;
         deadline = (uint64_t) now.tv_sec * 1000000U + now.tv_nsec / 1000U + 130U * 1000000U;
         r = sd_bus_message_new_method_call(bus, &req, SECRETS_NAME, SVC_PATH, IF_SVC, method);
         if (r < 0 ||
             sd_bus_message_open_container(req, 'a', "o") < 0 ||
-            sd_bus_message_append(req, "o", COLL_PATH) < 0 ||
+            sd_bus_message_append(req, "o", collection) < 0 ||
             sd_bus_message_close_container(req) < 0)
                 return EXIT_FAILURE;
         if (call_before(bus, req, deadline, &error, &reply) < 0) {
@@ -301,14 +326,14 @@ static int lock_or_unlock(const char *method) {
         }
 
         const char *prompt;
-        handled = read_handled_objects(reply);
+        handled = read_handled_objects(reply, collection);
         if (handled < 0 || sd_bus_message_read(reply, "o", &prompt) <= 0 ||
             sd_bus_message_at_end(reply, true) <= 0) {
                 fprintf(stderr, "secretctl: invalid lock operation reply\n");
                 return EXIT_FAILURE;
         }
         if (!streq(prompt, "/")) {
-                struct prompt_wait w = {};
+                struct prompt_wait w = { .collection = collection };
                 _cleanup_(sd_bus_slot_unrefp) sd_bus_slot *slot = NULL;
                 _cleanup_(sd_bus_message_unrefp) sd_bus_message *preq = NULL, *prep = NULL;
 
@@ -348,7 +373,7 @@ static int lock_or_unlock(const char *method) {
         }
         req = sd_bus_message_unref(req);
         reply = sd_bus_message_unref(reply);
-        if (sd_bus_message_new_method_call(bus, &req, SECRETS_NAME, COLL_PATH,
+        if (sd_bus_message_new_method_call(bus, &req, SECRETS_NAME, collection,
                                            "org.freedesktop.DBus.Properties", "Get") < 0 ||
             sd_bus_message_append(req, "ss", IF_COLL, "Locked") < 0 ||
             call_before(bus, req, deadline, &error, &reply) < 0 ||

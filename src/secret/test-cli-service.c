@@ -10,7 +10,7 @@
 #include <systemd/sd-event.h>
 
 #define ROOT "/org/freedesktop/secrets"
-#define COLLECTION ROOT "/collection/default"
+#define COLLECTION ROOT "/collection/c7"
 #define PROMPT ROOT "/prompt/test"
 
 typedef struct TestService {
@@ -18,10 +18,26 @@ typedef struct TestService {
         bool locked;
 } TestService;
 
+static int read_alias(sd_bus_message *message, void *userdata, sd_bus_error *error) {
+        TestService *service = userdata;
+        const char *alias;
+
+        assert(sd_bus_message_read(message, "s", &alias) > 0);
+        assert(strcmp(alias, "default") == 0);
+        return sd_bus_reply_method_return(message, "o", strcmp(service->mode, "no-default") == 0 ? "/" : COLLECTION);
+}
+
 static int lock_request(sd_bus_message *message, void *userdata, sd_bus_error *error) {
         TestService *service = userdata;
         bool expected = sd_bus_message_is_method_call(message, "org.freedesktop.Secret.Service", "Lock");
+        const char *path;
 
+        assert(strcmp(service->mode, "no-default") != 0);
+        assert(sd_bus_message_enter_container(message, 'a', "o") > 0);
+        assert(sd_bus_message_read(message, "o", &path) > 0);
+        if (strcmp(path, COLLECTION) != 0)
+                return sd_bus_error_set(error, SD_BUS_ERROR_UNKNOWN_OBJECT, "Not the default collection");
+        assert(sd_bus_message_at_end(message, false) > 0);
         service->locked = strstr(service->mode, "wrong-state") ? !expected : expected;
         if (strncmp(service->mode, "prompt-", 7) == 0)
                 return sd_bus_reply_method_return(message, "aoo", 0, PROMPT);
@@ -60,14 +76,21 @@ static int get_locked(sd_bus *bus, const char *path, const char *interface, cons
         return sd_bus_message_append(reply, "b", service->locked);
 }
 
+static int get_items(sd_bus *bus, const char *path, const char *interface, const char *property,
+                     sd_bus_message *reply, void *userdata, sd_bus_error *error) {
+        return sd_bus_message_append(reply, "ao", 0);
+}
+
 static const sd_bus_vtable service_vtable[] = {
         SD_BUS_VTABLE_START(0),
+        SD_BUS_METHOD("ReadAlias", "s", "o", read_alias, SD_BUS_VTABLE_UNPRIVILEGED),
         SD_BUS_METHOD("Lock", "ao", "aoo", lock_request, SD_BUS_VTABLE_UNPRIVILEGED),
         SD_BUS_METHOD("Unlock", "ao", "aoo", lock_request, SD_BUS_VTABLE_UNPRIVILEGED),
         SD_BUS_VTABLE_END,
 };
 static const sd_bus_vtable collection_vtable[] = {
         SD_BUS_VTABLE_START(0),
+        SD_BUS_PROPERTY("Items", "ao", get_items, 0, 0),
         SD_BUS_PROPERTY("Locked", "b", get_locked, 0, 0),
         SD_BUS_VTABLE_END,
 };

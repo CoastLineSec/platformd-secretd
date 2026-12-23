@@ -21,7 +21,7 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-for mode in empty other wrong-state good state-error prompt-empty prompt-other \
+for mode in empty other wrong-state good state-error no-default prompt-empty prompt-other \
             prompt-wrong-state prompt-dismissed prompt-invalid prompt-good; do
         "$service" "$mode" > "$TMPDIR/service.log" &
         pid=$!
@@ -32,6 +32,20 @@ for mode in empty other wrong-state good state-error prompt-empty prompt-other \
                 [ "$i" -lt 100 ] || exit 1
                 sleep 0.01
         done
+        case "$mode" in
+                good)
+                        timeout 3 "$client" list > "$TMPDIR/output"
+                        grep -q '^default collection (unlocked):$' "$TMPDIR/output"
+                        grep -q '(no items)' "$TMPDIR/output"
+                        ;;
+                no-default)
+                        result=0
+                        timeout 3 "$client" list > "$TMPDIR/output" 2> "$TMPDIR/error" || result=$?
+                        [ "$result" -eq 1 ]
+                        [ ! -s "$TMPDIR/output" ]
+                        [ -s "$TMPDIR/error" ]
+                        ;;
+        esac
         for verb in lock unlock; do
                 result=0
                 timeout 3 "$client" "$verb" > "$TMPDIR/output" 2> "$TMPDIR/error" || result=$?
