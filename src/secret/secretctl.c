@@ -202,17 +202,16 @@ static int cmd_list(void) {
 
         if (read_default_collection(bus, &alias, &collection) < 0)
                 return EXIT_FAILURE;
-        (void) sd_bus_get_property_trivial(bus, SECRETS_NAME, collection, IF_COLL,
-                                           "Locked", NULL, 'b', &locked);
-        printf("default collection (%s):\n", locked ? "locked" : "unlocked");
-
-        r = sd_bus_get_property(bus, SECRETS_NAME, collection, IF_COLL, "Items", &error, &items, "ao");
+        r = sd_bus_get_property_trivial(bus, SECRETS_NAME, collection, IF_COLL, "Locked", &error, 'b', &locked);
+        if (r >= 0)
+                r = sd_bus_get_property(bus, SECRETS_NAME, collection, IF_COLL, "Items", &error, &items, "ao");
         if (r < 0) {
                 fprintf(stderr, "secretctl: %s\n", error.message ? error.message : strerror(-r));
                 return EXIT_FAILURE;
         }
-        if (sd_bus_message_enter_container(items, 'a', "o") < 0)
+        if (sd_bus_message_enter_container(items, 'a', "o") <= 0)
                 return EXIT_FAILURE;
+        printf("default collection (%s):\n", locked ? "locked" : "unlocked");
         for (;;) {
                 const char *ip;
                 _cleanup_free_ char *label = NULL;

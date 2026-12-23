@@ -38,7 +38,7 @@ for mode in empty other wrong-state good state-error no-default prompt-empty pro
                         grep -q '^default collection (unlocked):$' "$TMPDIR/output"
                         grep -q '(no items)' "$TMPDIR/output"
                         ;;
-                no-default)
+                no-default|state-error)
                         result=0
                         timeout 3 "$client" list > "$TMPDIR/output" 2> "$TMPDIR/error" || result=$?
                         [ "$result" -eq 1 ]
