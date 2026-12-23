@@ -39,6 +39,8 @@ meson test -C build
 sudo meson install -C build
 ```
 
+## Usage
+
 Only one service may own `org.freedesktop.secrets` in a user session. Enable
 platformd-secretd after disabling any other Secret Service provider:
 
@@ -51,8 +53,9 @@ cleared when the last ordinary login session ends. Persistent stores are
 upgraded to version 3 when loaded; earlier package versions cannot read the
 upgraded format.
 
-See [docs/secret-service.md](docs/secret-service.md) and the
-`platformd-secretd.service(8)` and `secretctl(1)` manual pages.
+See [Secret Service](docs/secret-service.md),
+[platformd-secretd.service(8)](man/platformd-secretd.service.xml), and
+[secretctl(1)](man/secretctl.xml).
 
 ## License
 

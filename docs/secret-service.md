@@ -19,7 +19,11 @@ The daemon provides:
   stale verification
 - a read-only Varlink interface for status and item metadata
 
-`secretctl` inspects the provider and controls the default collection.
+`secretctl list`, `secretctl lock`, and `secretctl unlock` resolve the
+`default` alias with `ReadAlias` and fail if it is unset. They do not accept a
+collection name. `secretctl list` fails if it cannot read the collection's
+`Locked` property. Locking or unlocking the default collection affects all
+collections.
 
 ## D-Bus interface
 
@@ -300,7 +304,8 @@ at most 4096 paths. Storage permits 65536 items, 4096 additional collections,
 
 ## Varlink interface
 
-The read-only `io.platformd.Secret` interface is served at:
+The read-only [`io.platformd.Secret`](../src/secret/io.platformd.Secret.varlink)
+interface is served at:
 
 ```text
 $XDG_RUNTIME_DIR/platformd-secretd/io.platformd.Secret
@@ -329,8 +334,8 @@ These fields describe recorded daemon state. `GetStatus()` does not probe the
 store, permissions, available space, or filesystem health. In particular,
 `storeReadOnly` being false does not guarantee that the next write will succeed.
 
-`ListItems()` returns labels, attributes, and timestamps. It never returns
-secret values.
+`ListItems()` returns labels, attributes, and timestamps for items in all
+collections. It never returns secret values.
 
 Example:
 
