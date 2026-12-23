@@ -1,6 +1,20 @@
 platformd-secretd NEWS
 ======================
 
+CHANGES WITH 0.1.6:
+
+        * secretctl list, lock and unlock now follow the default collection
+          alias of the Secret Service. If the alias is unset, these commands
+          fail instead of operating on the fixed object path
+          /org/freedesktop/secrets/collection/default.
+
+        * secretctl list no longer reports a collection as unlocked if its
+          lock state cannot be determined.
+
+        * secretctl now rejects unexpected arguments. In particular,
+          specifying a collection name after lock or unlock no longer
+          changes the lock state of the default collection.
+
 CHANGES WITH 0.1.5:
 
         Incompatible changes:
