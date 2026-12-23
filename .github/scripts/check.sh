@@ -24,9 +24,9 @@ cd -- "$source_dir"
 git -c safe.directory="$source_dir" diff --check
 shellcheck .github/scripts/check.sh
 actionlint .github/workflows/ci.yml
-for file in man/*.xml polkit/*.policy; do
-        xmllint --nonet --noout "$file"
-done
+xmllint --nonet --noout --valid man/*.xml
+xmllint --nonet --noout polkit/*.policy
+python3 -I .github/scripts/check-docs.py
 
 run meson setup "$check_dir/build" "$source_dir" --prefix=/usr -Dwerror=true "$@"
 run meson compile -C "$check_dir/build"
