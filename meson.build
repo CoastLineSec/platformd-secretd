@@ -43,3 +43,4 @@ configure_file(
 polkit = dependency('polkit-gobject-1', required : false)
 polkit_action_dir = polkit.found() ? polkit.get_variable(pkgconfig : 'actiondir') : '/usr/share/polkit-1/actions'
 install_data('polkit/io.platformd.secret1.policy', install_dir : polkit_action_dir)
+install_data('polkit/io.platformd.secret1.png', install_dir : get_option('datadir') / 'icons/hicolor/512x512/apps')

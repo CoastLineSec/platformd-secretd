@@ -34,6 +34,8 @@ run meson test -C "$check_dir/build" --print-errorlogs
 run meson install -C "$check_dir/build" --no-rebuild --destdir="$check_dir/stage"
 test -x "$check_dir/stage/usr/libexec/platformd-secretd"
 test -f "$check_dir/stage/usr/share/varlink/io.platformd.Secret.varlink"
+icon=$(xmllint --xpath 'string(/policyconfig/icon_name)' "$check_dir/stage/usr/share/polkit-1/actions/io.platformd.secret1.policy")
+test -s "$check_dir/stage/usr/share/icons/hicolor/512x512/apps/$icon.png"
 test -f "$check_dir/stage/usr/share/man/man8/platformd-secretd.service.8"
 (
         cd -- "$check_dir/build/man"
