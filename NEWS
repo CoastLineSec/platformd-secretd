@@ -1,6 +1,15 @@
 platformd-secretd NEWS
 ======================
 
+CHANGES WITH 0.1.7:
+
+        * The polkit action for unlocking a Secret Service collection now
+          specifies an icon. The authorization policy is unchanged.
+
+        * The secretctl(1) manual page now documents how the default
+          collection is selected and how locking it affects other
+          collections.
+
 CHANGES WITH 0.1.6:
 
         * secretctl list, lock and unlock now follow the default collection
