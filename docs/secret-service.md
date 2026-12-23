@@ -286,6 +286,13 @@ An inaccessible credential directory, an unreadable or malformed credential,
 or failure to load an explicitly selected key file causes startup to fail.
 No store is created or modified in this case.
 
+With `--require-vault-key`, the daemon also fails to start if neither source
+supplies a key. This check precedes acquisition of the D-Bus name and access
+to the store. A key of the correct length need not match the existing store.
+If decryption fails, the store remains read-only. See
+[platformd-secretd.service(8)](../man/platformd-secretd.service.xml) for an
+example using a service credential.
+
 Owned plaintext buffers, transport keys, and the vault key are cleansed on
 release. Secret-bearing D-Bus messages are marked sensitive. This does not
 establish erasure of copies held by callers or other libraries. The key is locked in

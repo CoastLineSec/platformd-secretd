@@ -55,6 +55,9 @@ cleared when the last ordinary login session ends. Persistent stores are
 upgraded to version 3 when loaded; earlier package versions cannot read the
 upgraded format.
 
+New persistent stores use cleartext unless a vault key is configured. Pass
+`--require-vault-key` to refuse startup without a key.
+
 See [Secret Service](docs/secret-service.md),
 [platformd-secretd.service(8)](man/platformd-secretd.service.xml), and
 [secretctl(1)](man/secretctl.xml).

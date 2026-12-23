@@ -37,7 +37,7 @@ fail() {
 }
 
 start() {
-    "$daemon" >"$work/daemon.log" 2>&1 &
+    "$daemon" "$@" >"$work/daemon.log" 2>&1 &
     pid=$!
     i=0
     while ! busctl --user --timeout=1 status org.freedesktop.secrets >/dev/null 2>&1; do
@@ -80,7 +80,8 @@ for size in 0 31 32 33; do
     head -c "$size" /dev/zero >"$work/credentials/size-$size/vault-key"
 done
 mkdir "$work/credentials/unreadable" "$work/credentials/directory" \
-    "$work/credentials/symlink" "$work/credentials/fifo"
+    "$work/credentials/symlink" "$work/credentials/fifo" "$work/credentials/wrong"
+head -c 32 /dev/zero | tr '\000' '\001' >"$work/credentials/wrong/vault-key"
 cp "$work/credentials/size-32/vault-key" "$work/credentials/unreadable/vault-key"
 chmod 000 "$work/credentials/unreadable/vault-key" "$work/credentials/unreadable-directory"
 mkdir "$work/credentials/directory/vault-key"
@@ -101,11 +102,11 @@ for seed in plaintext encrypted; do
 done
 
 n=0
-for source in none empty-directory unrelated missing-directory unreadable-directory \
+for source in none empty-environment empty-directory unrelated missing-directory unreadable-directory \
     credential-0 credential-31 credential-32 credential-33 credential-unreadable \
-    credential-directory credential-symlink credential-fifo explicit-missing \
+    credential-directory credential-symlink credential-fifo credential-wrong explicit-missing \
     explicit-0 explicit-31 explicit-32 explicit-33 explicit-unreadable \
-    explicit-directory explicit-symlink explicit-fifo fallback precedence invalid-precedence; do
+    explicit-directory explicit-symlink explicit-fifo explicit-wrong fallback precedence invalid-precedence; do
     if { [ "$source" = credential-unreadable ] || [ "$source" = explicit-unreadable ]; } && \
         [ -r "$work/credentials/unreadable/vault-key" ]; then
         echo "SKIP: $source (file permissions are bypassed)"
@@ -120,6 +121,11 @@ for source in none empty-directory unrelated missing-directory unreadable-direct
     expected=invalid
     case "$source" in
         none) expected=plaintext ;;
+        empty-environment)
+            CREDENTIALS_DIRECTORY=
+            SECRETD_VAULT_KEY_FILE=
+            expected=plaintext
+            ;;
         empty-directory|unrelated)
             CREDENTIALS_DIRECTORY="$work/credentials/$source"
             expected=plaintext
@@ -131,10 +137,18 @@ for source in none empty-directory unrelated missing-directory unreadable-direct
             CREDENTIALS_DIRECTORY="$work/credentials/size-${source#credential-}"
             [ "$source" != credential-32 ] || expected=encrypted
             ;;
+        credential-wrong)
+            CREDENTIALS_DIRECTORY="$work/credentials/wrong"
+            expected=wrong-key
+            ;;
         credential-*) CREDENTIALS_DIRECTORY="$work/credentials/${source#credential-}" ;;
         explicit-0|explicit-31|explicit-32|explicit-33)
             SECRETD_VAULT_KEY_FILE="$work/credentials/size-${source#explicit-}/vault-key"
             [ "$source" != explicit-32 ] || expected=encrypted
+            ;;
+        explicit-wrong)
+            SECRETD_VAULT_KEY_FILE="$work/credentials/wrong/vault-key"
+            expected=wrong-key
             ;;
         explicit-*) SECRETD_VAULT_KEY_FILE="$work/credentials/${source#explicit-}/vault-key" ;;
         fallback)
@@ -154,49 +168,78 @@ for source in none empty-directory unrelated missing-directory unreadable-direct
     esac
     export CREDENTIALS_DIRECTORY SECRETD_VAULT_KEY_FILE
 
-    for initial in new plaintext encrypted; do
-        test_case="$source/$initial"
-        XDG_DATA_HOME="$work/case-$source-$initial"
-        export XDG_DATA_HOME
-        if [ "$initial" != new ]; then
-            mkdir -p "$XDG_DATA_HOME/platformd-secretd"
-            cp "$work/seed-$initial/platformd-secretd/secrets" "$XDG_DATA_HOME/platformd-secretd/secrets"
+    source_expected=$expected
+    for mode in optional required; do
+        set --
+        expected=$source_expected
+        if [ "$mode" = required ]; then
+            set -- --require-vault-key
+            [ "$expected" != plaintext ] || expected=invalid
         fi
+        for initial in new plaintext encrypted; do
+            test_case="$source/$mode/$initial"
+            XDG_DATA_HOME="$work/case-$source-$mode-$initial"
+            export XDG_DATA_HOME
+            if [ "$initial" != new ]; then
+                mkdir -p "$XDG_DATA_HOME/platformd-secretd"
+                cp "$work/seed-$initial/platformd-secretd/secrets" "$XDG_DATA_HOME/platformd-secretd/secrets"
+            fi
 
-        if [ "$expected" = invalid ]; then
-            if start; then
-                fail "$test_case: invalid key was accepted"
-            fi
-            [ ! -e "$XDG_DATA_HOME/platformd-secretd/secrets" ] || \
-                { [ "$initial" != new ] && cmp "$work/seed-$initial/platformd-secretd/secrets" \
-                    "$XDG_DATA_HOME/platformd-secretd/secrets"; } ||
-                fail "$test_case: startup changed the store"
-        else
-            start || fail "$test_case: valid configuration was rejected"
-            if [ "$initial" = encrypted ] && [ "$expected" = plaintext ]; then
-                if store >/dev/null 2>&1; then
-                    fail "$test_case: encrypted store was writable without a key"
+            if [ "$expected" = invalid ]; then
+                if start "$@"; then
+                    fail "$test_case: unavailable or invalid key was accepted"
                 fi
-                cmp "$work/seed-encrypted/platformd-secretd/secrets" \
-                    "$XDG_DATA_HOME/platformd-secretd/secrets" || fail "$test_case: encrypted store changed"
-            else
-                if [ "$initial" != new ]; then
-                    [ "$(secret-tool lookup test vault-key)" = vault-key-test-secret ] ||
-                        fail "$test_case: existing secret was not restored"
-                fi
-                store
-                [ "$(secret-tool lookup test vault-key)" = vault-key-test-secret ] ||
-                    fail "$test_case: secret round-trip failed"
-                if [ "$expected" = encrypted ]; then
-                    check_cipher 1
+                if [ "$initial" = new ]; then
+                    [ ! -e "$XDG_DATA_HOME" ] || fail "$test_case: startup created the data directory"
                 else
-                    check_cipher 0
+                    [ ! -e "$XDG_DATA_HOME/platformd-secretd/secrets.lock" ] ||
+                        fail "$test_case: startup created the store lock"
+                    cmp "$work/seed-$initial/platformd-secretd/secrets" \
+                        "$XDG_DATA_HOME/platformd-secretd/secrets" || fail "$test_case: startup changed the store"
                 fi
+            else
+                start "$@" || fail "$test_case: valid configuration was rejected"
+                if [ "$initial" = encrypted ] && \
+                    { [ "$expected" = plaintext ] || [ "$expected" = wrong-key ]; }; then
+                    if store >/dev/null 2>&1; then
+                        fail "$test_case: encrypted store was writable without the matching key"
+                    fi
+                    cmp "$work/seed-encrypted/platformd-secretd/secrets" \
+                        "$XDG_DATA_HOME/platformd-secretd/secrets" || fail "$test_case: encrypted store changed"
+                else
+                    if [ "$initial" != new ]; then
+                        [ "$(secret-tool lookup test vault-key)" = vault-key-test-secret ] ||
+                            fail "$test_case: existing secret was not restored"
+                    fi
+                    store
+                    [ "$(secret-tool lookup test vault-key)" = vault-key-test-secret ] ||
+                        fail "$test_case: secret round-trip failed"
+                    if [ "$expected" != plaintext ]; then
+                        check_cipher 1
+                    else
+                        check_cipher 0
+                    fi
+                fi
+                stop
             fi
-            stop
-        fi
-        n=$((n + 1))
+            n=$((n + 1))
+        done
     done
 done
+
+unset CREDENTIALS_DIRECTORY SECRETD_VAULT_KEY_FILE
+XDG_DATA_HOME="$work/arguments"
+export XDG_DATA_HOME
+for option in --help -h --version; do
+    "$daemon" "$option" >"$work/arguments.log" 2>&1
+    "$daemon" --require-vault-key "$option" >"$work/arguments.log" 2>&1
+done
+"$daemon" --help | grep -q -- '--require-vault-key' || fail "missing option in help output"
+for option in --unknown --require-vault-key=yes unexpected; do
+    status=0
+    "$daemon" "$option" >"$work/arguments.log" 2>&1 || status=$?
+    [ "$status" -eq 1 ] || fail "$option: unexpected exit status $status"
+done
+[ ! -e "$XDG_DATA_HOME" ] || fail "argument parsing created the data directory"
 
 echo "PASS: $n vault-key configurations preserved storage guarantees"

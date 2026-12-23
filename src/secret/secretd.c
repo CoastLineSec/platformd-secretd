@@ -2,6 +2,7 @@
 /* freedesktop Secret Service provider with optional platform release policy. */
 
 #include <errno.h>
+#include <getopt.h>
 #include <inttypes.h>
 #include <signal.h>
 #include <stdbool.h>
@@ -4633,30 +4634,63 @@ static void manager_clear(Manager *manager) {
         manager->system_bus = sd_bus_flush_close_unref(manager->system_bus);
 }
 
+static int parse_argv(int argc, char **argv, bool *require_vault_key) {
+        enum {
+                ARG_VERSION = 0x100,
+                ARG_REQUIRE_VAULT_KEY,
+        };
+        static const struct option options[] = {
+                { "help",              no_argument, NULL, 'h'                   },
+                { "version",           no_argument, NULL, ARG_VERSION           },
+                { "require-vault-key", no_argument, NULL, ARG_REQUIRE_VAULT_KEY },
+                {},
+        };
+        int c;
+
+        while ((c = getopt_long(argc, argv, "h", options, NULL)) >= 0)
+                switch (c) {
+                case 'h':
+                        puts("platformd-secretd [OPTIONS...]\n\nProvide the Secret Service interface.\n\n"
+                             "  -h --help               Show this help\n"
+                             "     --version            Show package version\n"
+                             "     --require-vault-key  Refuse startup without a vault key");
+                        return 0;
+                case ARG_VERSION:
+                        puts("platformd-secretd " PROGRAM_VERSION);
+                        return 0;
+                case ARG_REQUIRE_VAULT_KEY:
+                        *require_vault_key = true;
+                        break;
+                case '?':
+                        return -EINVAL;
+                default:
+                        return -EINVAL;
+                }
+
+        if (optind < argc) {
+                fprintf(stderr, "Unexpected argument: %s\n", argv[optind]);
+                return -EINVAL;
+        }
+
+        return 1;
+}
+
 int main(int argc, char **argv) {
         _cleanup_(sd_event_unrefp) sd_event *event = NULL;
         _cleanup_(sd_bus_flush_close_unrefp) sd_bus *bus = NULL;
         _cleanup_free_ char *store = NULL, *store_lock = NULL;
         Manager manager = { .lock_fd = -1, .store_lock_fd = -1 };
+        bool require_vault_key = false;
         int r;
 
-        if (argc == 2 && (streq(argv[1], "--help") || streq(argv[1], "-h"))) {
-                puts("platformd-secretd [OPTIONS...]\n\nProvide the Secret Service interface.\n\n"
-                     "  -h --help     Show this help\n"
-                     "     --version  Show package version");
-                return EXIT_SUCCESS;
-        }
-        if (argc == 2 && streq(argv[1], "--version")) {
-                puts("platformd-secretd " PROGRAM_VERSION);
-                return EXIT_SUCCESS;
-        }
-        if (argc != 1) {
-                fprintf(stderr, "Unexpected argument: %s\n", argv[1]);
-                return EXIT_FAILURE;
-        }
+        r = parse_argv(argc, argv, &require_vault_key);
+        if (r <= 0)
+                return r < 0 ? EXIT_FAILURE : EXIT_SUCCESS;
 
         if ((r = load_vault_key()) < 0)
                 return fail("load vault key", r);
+        if (require_vault_key && !g_encrypting)
+                return fail("Vault key required but not configured", -ENOKEY);
 
         if ((r = sd_event_default(&event)) < 0)
                 return fail("sd_event_default", r);
