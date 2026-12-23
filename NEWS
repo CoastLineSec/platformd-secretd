@@ -1,6 +1,13 @@
 platformd-secretd NEWS
 ======================
 
+CHANGES WITH 0.1.8:
+
+        * platformd-secretd now accepts --require-vault-key. If this option
+          is specified and no vault key is loaded, the service fails to
+          start before acquiring its D-Bus name or opening the store.
+          A vault key remains optional by default.
+
 CHANGES WITH 0.1.7:
 
         * The polkit action for unlocking a Secret Service collection now
