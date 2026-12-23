@@ -47,6 +47,17 @@ for mode in empty other wrong-state good state-error no-default prompt-empty pro
                         ;;
         esac
         for verb in lock unlock; do
+                if [ "$mode" = good ]; then
+                        result=0
+                        timeout 3 "$client" "$verb" other > "$TMPDIR/output" 2> "$TMPDIR/error" || result=$?
+                        [ "$result" -eq 1 ]
+                        [ ! -s "$TMPDIR/output" ]
+                        [ -s "$TMPDIR/error" ]
+                        expected=unlocked
+                        [ "$verb" = lock ] || expected=locked
+                        timeout 3 "$client" list > "$TMPDIR/output"
+                        grep -q "^default collection ($expected):$" "$TMPDIR/output"
+                fi
                 result=0
                 timeout 3 "$client" "$verb" > "$TMPDIR/output" 2> "$TMPDIR/error" || result=$?
                 case "$mode" in

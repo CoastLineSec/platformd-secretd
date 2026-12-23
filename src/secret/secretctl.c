@@ -414,6 +414,11 @@ static int help(void) {
 int main(int argc, char *argv[]) {
         const char *verb = argc > 1 ? argv[1] : "help";
 
+        if (argc > 2) {
+                fprintf(stderr, "secretctl: too many arguments\n");
+                return EXIT_FAILURE;
+        }
+
         if (streq(verb, "status"))
                 return cmd_status();
         if (streq(verb, "list"))
