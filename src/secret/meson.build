@@ -23,11 +23,12 @@ secretd_test = executable(
         'policy.c',
         'test-session.c',
         'test-caller.c',
+        'test-notification-lookup.c',
         c_args : ['-DSECRETD_TESTING'],
         link_args : ['-Wl,--wrap=sd_uid_get_display', '-Wl,--wrap=sd_pid_get_session',
                      '-Wl,--wrap=sd_uid_get_sessions', '-Wl,--wrap=sd_session_get_uid',
                      '-Wl,--wrap=sd_session_is_active', '-Wl,--wrap=sd_session_is_remote',
-                     '-Wl,--wrap=sd_session_get_class'],
+                     '-Wl,--wrap=sd_session_get_class', '-Wl,--wrap=sd_bus_call_async'],
         dependencies : [libsystemd, libcrypto],
 )
 

@@ -135,6 +135,11 @@ expect_denial() {
                 exit 1
         }
         case "$mode" in
+                agent-only)
+                        stats=$(varlinkctl call "$stats_socket" io.platformd.Test.GetStats '{}')
+                        printf '%s\n' "$stats" | grep -Eq '"trustCalls"[[:space:]]*:[[:space:]]*1'
+                        printf '%s\n' "$stats" | grep -Eq '"verifyCalls"[[:space:]]*:[[:space:]]*0'
+                        ;;
                 no-notifications|notification-disappear|presentation-timeout)
                         stats=$(varlinkctl call "$stats_socket" io.platformd.Test.GetStats '{}')
                         printf '%s\n' "$stats" | grep -Eq '"verifyCalls"[[:space:]]*:[[:space:]]*1'
@@ -162,6 +167,7 @@ expect_denial wrong-policy
 expect_denial wrong-session
 expect_denial wrong-reason
 expect_release agent-only fresh-verification
+SECRETD_TEST_OWNER_ERROR=1 expect_denial agent-only
 expect_denial no-notifications
 expect_denial verify-legacy
 expect_denial notification-error
