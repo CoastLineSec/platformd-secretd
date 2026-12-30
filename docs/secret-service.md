@@ -64,10 +64,12 @@ previous set also clears the collection.
 
 Daemon restart, loss of the logind bus owner, unavailable session state, and
 monitor failure clear session secrets. The collection is unavailable until
-logind ownership and an eligible login session are established. Recovery from a
-failed session monitor requires a daemon restart. Persistent collections do not
-require session collection availability. Existing collection locks and per-item
-release policies apply to session items.
+logind ownership and an eligible login session are established. Failed session
+monitors are recreated with a retry delay increasing from one to 30 seconds.
+The collection remains unavailable until monitoring and a fresh session query
+succeed. Discarded items are not restored. Persistent collections do not require
+session collection availability. Existing collection locks and per-item release
+policies apply to session items.
 
 ### org.freedesktop.Secret.Service
 

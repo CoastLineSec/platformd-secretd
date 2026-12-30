@@ -8,6 +8,8 @@
 #define sd_session_get_uid test_session_get_uid
 #define sd_session_get_class test_session_get_class
 #define sd_session_get_state test_session_get_state
+#define sd_login_monitor_new test_login_monitor_new
+#define sd_login_monitor_flush test_login_monitor_flush
 #define main secretd_main
 #include "secretd.c"
 #undef main
@@ -15,9 +17,29 @@
 #undef sd_session_get_uid
 #undef sd_session_get_class
 #undef sd_session_get_state
+#undef sd_login_monitor_new
+#undef sd_login_monitor_flush
 
 static const char *const *test_sessions;
 static int test_failure;
+static bool test_monitor_new_failure, test_monitor_flush_failure;
+static unsigned test_monitor_attempts;
+
+int sd_login_monitor_new(const char *category, sd_login_monitor **ret);
+int sd_login_monitor_flush(sd_login_monitor *monitor);
+
+int test_login_monitor_new(const char *category, sd_login_monitor **ret) {
+        test_monitor_attempts++;
+        if (test_monitor_new_failure)
+                return -EMFILE;
+        return sd_login_monitor_new(category, ret);
+}
+
+int test_login_monitor_flush(sd_login_monitor *monitor) {
+        if (test_monitor_flush_failure)
+                return -EIO;
+        return sd_login_monitor_flush(monitor);
+}
 
 int test_uid_get_sessions(uid_t uid, int require_active, char ***ret) {
         size_t n = 0;
@@ -327,6 +349,95 @@ static void test_deletion_signals(Manager *manager, sd_event *event) {
                 free(test.items[i]);
 }
 
+static void run_login_retry(Manager *manager, sd_event *event) {
+        unsigned attempts = test_monitor_attempts;
+        uint64_t now, deadline;
+
+        assert(manager->login_retry);
+        assert(sd_event_now(event, CLOCK_BOOTTIME, &now) >= 0);
+        assert(sd_event_source_get_time(manager->login_retry, &deadline) >= 0);
+        assert(deadline > now && deadline <= now + 30U * 1000000U);
+        assert(sd_event_source_set_time(manager->login_retry, 0) >= 0);
+        for (unsigned i = 0; attempts == test_monitor_attempts && i < 100; i++)
+                assert(sd_event_run(event, 100U * 1000U) >= 0);
+        assert(test_monitor_attempts == attempts + 1);
+}
+
+static void test_monitor_recovery(Manager *manager, sd_event *event) {
+        const char *const first[] = { "first", NULL };
+        const uint64_t delays[] = { 2000000U, 4000000U, 8000000U, 16000000U, 30000000U, 30000000U };
+        Item *persistent = add_item(manager, COLLECTION_PATH);
+        sd_event_source *retry;
+        unsigned attempts;
+
+        manager->logind_retry = sd_event_source_unref(manager->logind_retry);
+        manager->logind_available = true;
+        test_sessions = first;
+        refresh_session_collection(manager);
+        add_item(manager, SESSION_COLLECTION_PATH);
+        assert(on_login_change(NULL, -1, EPOLLHUP, manager) >= 0);
+        assert_empty(manager);
+        assert(!manager->login_available && !manager->login_monitor && !manager->login_event);
+        assert(!manager->login_sessions);
+        assert(collection_path_locked(manager, SESSION_COLLECTION_PATH));
+        assert(!session_collection_current(manager));
+        assert(!collection_path_locked(manager, COLLECTION_PATH));
+        assert(manager->items == persistent);
+        assert(manager->login_retry && manager->login_retry_usec == 1000000U);
+        retry = manager->login_retry;
+        schedule_login_retry(manager);
+        assert(manager->login_retry == retry && manager->login_retry_usec == 1000000U);
+        attempts = test_monitor_attempts;
+        assert(sd_event_run(event, 0) >= 0);
+        assert(test_monitor_attempts == attempts);
+
+        test_monitor_new_failure = true;
+        for (unsigned i = 0; i < sizeof(delays) / sizeof(delays[0]); i++) {
+                run_login_retry(manager, event);
+                assert(manager->login_retry_usec == delays[i]);
+                assert(!manager->login_available && !manager->login_monitor && !manager->login_event);
+                assert(!session_collection_current(manager));
+                assert(manager->items == persistent);
+        }
+        test_monitor_new_failure = false;
+        test_sessions = NULL;
+        run_login_retry(manager, event);
+        assert(manager->login_monitor && manager->login_event);
+        assert(!manager->login_retry && manager->login_retry_usec == 0);
+        assert(!manager->login_available && !session_collection_current(manager));
+        test_sessions = first;
+        assert(on_login_change(NULL, -1, EPOLLIN, manager) >= 0);
+        assert(manager->login_available && session_collection_current(manager));
+        assert_empty(manager);
+
+        add_item(manager, SESSION_COLLECTION_PATH);
+        test_monitor_flush_failure = true;
+        assert(on_login_change(NULL, -1, EPOLLIN, manager) >= 0);
+        test_monitor_flush_failure = false;
+        assert_empty(manager);
+        assert(!manager->login_available && manager->login_retry_usec == 1000000U);
+        test_failure = 1;
+        run_login_retry(manager, event);
+        assert(manager->login_monitor && manager->login_event);
+        assert(!manager->login_available && !session_collection_current(manager));
+        test_failure = 0;
+        assert(on_login_change(NULL, -1, EPOLLIN, manager) >= 0);
+        assert(manager->login_available && session_collection_current(manager));
+
+        add_item(manager, SESSION_COLLECTION_PATH);
+        assert(on_login_change(NULL, -1, EPOLLERR, manager) >= 0);
+        manager->logind_available = false;
+        run_login_retry(manager, event);
+        assert(manager->login_monitor && manager->login_event);
+        assert(!manager->login_available && !session_collection_current(manager));
+        manager->logind_available = true;
+        refresh_session_collection(manager);
+        assert(manager->login_available && session_collection_current(manager));
+        assert_empty(manager);
+        assert(manager->items == persistent);
+        item_destroy(manager, persistent);
+}
+
 int main(void) {
         _cleanup_(sd_bus_flush_close_unrefp) sd_bus *bus = NULL;
         _cleanup_(sd_event_unrefp) sd_event *event = NULL;
@@ -351,7 +462,14 @@ int main(void) {
         assert(collection_new(&manager, COLLECTION_PATH, "Default"));
         assert(collection_new(&manager, SESSION_COLLECTION_PATH, "Session"));
         assert(alias_set(&manager, "session", SESSION_COLLECTION_PATH) >= 0);
-        assert(sd_login_monitor_new("session", &manager.login_monitor) >= 0);
+        test_monitor_new_failure = true;
+        setup_session_collection(&manager, event);
+        assert(!manager.login_monitor && !manager.login_available);
+        assert(manager.login_retry && manager.login_retry_usec == 1000000U);
+        test_monitor_new_failure = false;
+        test_sessions = first;
+        run_login_retry(&manager, event);
+        assert(manager.login_monitor && manager.login_event && manager.login_available);
 
         test_sessions = first;
         refresh_session_collection(&manager);
@@ -434,18 +552,17 @@ int main(void) {
         }
         assert_empty(&manager);
         assert(manager.logind_retry);
-        manager.logind_available = true;
-        refresh_session_collection(&manager);
-        add_item(&manager, SESSION_COLLECTION_PATH);
-        assert(on_login_change(NULL, -1, EPOLLHUP, &manager) >= 0);
-        assert_empty(&manager);
-        assert(!manager.login_available);
-        assert(!manager.login_monitor);
-        assert(sd_login_monitor_new("session", &manager.login_monitor) >= 0);
-        manager.logind_available = true;
+        test_monitor_recovery(&manager, event);
         test_deferred_mutations(&manager, event);
         test_deletion_signals(&manager, event);
+        assert(on_login_change(NULL, -1, EPOLLHUP, &manager) >= 0);
+        assert(manager.login_retry);
+        assert(sd_event_source_set_time(manager.login_retry, 0) >= 0);
         manager_clear(&manager);
+        assert(!manager.login_retry && !manager.login_event && !manager.login_monitor);
+        unsigned attempts = test_monitor_attempts;
+        assert(sd_event_run(event, 0) >= 0);
+        assert(test_monitor_attempts == attempts);
         manager_instance = NULL;
         puts("PASS: volatile storage, concurrent sessions, logout, linger, and logind loss");
         return EXIT_SUCCESS;

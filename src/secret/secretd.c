@@ -139,6 +139,8 @@ typedef struct Manager {
         sd_event_source *system_retry;
         sd_login_monitor *login_monitor;
         sd_event_source *login_event;
+        sd_event_source *login_retry;
+        uint64_t login_retry_usec;
         char **login_sessions;
         bool login_available;
         bool logind_available;
@@ -4441,6 +4443,33 @@ static void refresh_session_collection(Manager *manager) {
                 emit_locked_changed();
 }
 
+static void setup_session_collection(Manager *manager, sd_event *event);
+
+static int on_login_retry(sd_event_source *source, uint64_t usec, void *userdata) {
+        Manager *manager = userdata;
+
+        manager->login_retry = sd_event_source_unref(manager->login_retry);
+        setup_session_collection(manager, sd_bus_get_event(manager->bus));
+        return 0;
+}
+
+static void schedule_login_retry(Manager *manager) {
+        int r;
+
+        if (manager->login_retry)
+                return;
+        if (manager->login_retry_usec == 0)
+                manager->login_retry_usec = 1000000U;
+        else if (manager->login_retry_usec < 15U * 1000000U)
+                manager->login_retry_usec *= 2;
+        else
+                manager->login_retry_usec = 30U * 1000000U;
+        r = sd_event_add_time_relative(sd_bus_get_event(manager->bus), &manager->login_retry,
+                                       CLOCK_BOOTTIME, manager->login_retry_usec, 0, on_login_retry, manager);
+        if (r < 0)
+                sd_journal_print(LOG_WARNING, "Failed to schedule session monitor recovery: %s", strerror(-r));
+}
+
 static int on_login_change(sd_event_source *source, int fd, uint32_t revents, void *userdata) {
         Manager *manager = userdata;
 
@@ -4449,7 +4478,10 @@ static int on_login_change(sd_event_source *source, int fd, uint32_t revents, vo
                 manager->login_available = false;
                 manager->login_event = sd_event_source_unref(manager->login_event);
                 manager->login_monitor = sd_login_monitor_unref(manager->login_monitor);
+                login_sessions_free(manager->login_sessions);
+                manager->login_sessions = NULL;
                 emit_locked_changed();
+                schedule_login_retry(manager);
                 return 0;
         }
         refresh_session_collection(manager);
@@ -4459,6 +4491,9 @@ static int on_login_change(sd_event_source *source, int fd, uint32_t revents, vo
 static void setup_session_collection(Manager *manager, sd_event *event) {
         int r;
 
+        if (manager->login_monitor)
+                return;
+        manager->login_retry = sd_event_source_unref(manager->login_retry);
         r = sd_login_monitor_new("session", &manager->login_monitor);
         if (r >= 0)
                 r = sd_event_add_io(event, &manager->login_event,
@@ -4470,8 +4505,10 @@ static void setup_session_collection(Manager *manager, sd_event *event) {
                 manager->login_event = sd_event_source_unref(manager->login_event);
                 manager->login_monitor = sd_login_monitor_unref(manager->login_monitor);
                 sd_journal_print(LOG_WARNING, "Session collection unavailable: %s", strerror(-r));
+                schedule_login_retry(manager);
                 return;
         }
+        manager->login_retry_usec = 0;
         refresh_session_collection(manager);
 }
 
@@ -4938,6 +4975,7 @@ static void manager_clear(Manager *manager) {
         manager->logind_query = sd_bus_slot_unref(manager->logind_query);
         manager->logind_retry = sd_event_source_unref(manager->logind_retry);
         manager->system_retry = sd_event_source_unref(manager->system_retry);
+        manager->login_retry = sd_event_source_unref(manager->login_retry);
         manager->login_event = sd_event_source_unref(manager->login_event);
         manager->login_monitor = sd_login_monitor_unref(manager->login_monitor);
         login_sessions_free(manager->login_sessions);
