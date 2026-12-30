@@ -130,6 +130,11 @@ test('stepup', find_program('sh'),
      args : [meson.current_source_dir() / 'test-stepup.sh', stepup_test],
      timeout : 60)
 
+notification_test = executable('test-notification', 'test-notification.c', 'vault.c', 'policy.c',
+     dependencies : [libsystemd, libcrypto])
+test('notification', find_program('sh'),
+     args : [meson.current_source_dir() / 'test-lock-state.sh', notification_test], timeout : 30)
+
 test('bulk-policy', find_program('sh'),
      args : [
              meson.current_source_dir() / 'test-bulk-policy.sh',

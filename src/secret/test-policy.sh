@@ -74,7 +74,7 @@ stop_case() {
 
 start_case() {
         mode="$1"
-        case_dir="$WORK/$mode-$(date +%s%N)"
+        case_dir=$(mktemp -d "$WORK/c.XXXXXX")
         system_address="unix:path=$case_dir/no-system-bus"
         if [ "$mode" = "polkit-delay" ]; then
                 system_address="$DBUS_SESSION_BUS_ADDRESS"
@@ -134,6 +134,17 @@ expect_denial() {
                 echo "FAIL: $mode released a denied item"
                 exit 1
         }
+        case "$mode" in
+                no-notifications|notification-disappear|presentation-timeout)
+                        stats=$(varlinkctl call "$stats_socket" io.platformd.Test.GetStats '{}')
+                        printf '%s\n' "$stats" | grep -Eq '"verifyCalls"[[:space:]]*:[[:space:]]*1'
+                        printf '%s\n' "$stats" | grep -Eq '"trustCalls"[[:space:]]*:[[:space:]]*1'
+                        ;;
+                notification-error|notification-zero|notification-early-close|notification-early-loss|verify-legacy)
+                        stats=$(varlinkctl call "$stats_socket" io.platformd.Test.GetStats '{}')
+                        printf '%s\n' "$stats" | grep -Eq '"verifyCalls"[[:space:]]*:[[:space:]]*0'
+                        ;;
+        esac
         stop_case
 }
 
@@ -150,6 +161,27 @@ expect_denial no-trust
 expect_denial wrong-policy
 expect_denial wrong-session
 expect_denial wrong-reason
+expect_release agent-only fresh-verification
+expect_denial no-notifications
+expect_denial verify-legacy
+expect_denial notification-error
+expect_denial notification-zero
+expect_denial notification-wrong-id
+expect_denial notification-early-close
+expect_denial notification-early-loss
+expect_denial notification-dismiss
+expect_denial notification-disappear
+expect_denial presentation-timeout
+expect_denial message-malformed
+expect_denial message-overflow
+
+start_case message-success
+store_item item fresh-verification test-value
+[ "$(lookup_item item)" = test-value ]
+stats=$(varlinkctl call "$stats_socket" io.platformd.Test.GetStats '{}')
+printf '%s\n' "$stats" | grep -Eq '"notificationMessages"[[:space:]]*:[[:space:]]*1'
+printf '%s\n' "$stats" | grep -Eq '"notificationCloses"[[:space:]]*:[[:space:]]*1'
+stop_case
 
 for mode in satisfied wrong-policy wrong-session wrong-reason mutation-timeout; do
         start_case "$mode"

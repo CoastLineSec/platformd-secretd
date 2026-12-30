@@ -31,6 +31,7 @@ and retrieve secrets.
 - libsecret for tests
 - polkit for interactive collection unlock
 - platformd-trustd and platformd-verifyd for protected items
+- a desktop notification service to display PAM informational and error messages
 
 ## Building
 

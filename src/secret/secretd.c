@@ -104,6 +104,7 @@ typedef struct Prompt {
 
 typedef struct StepUp StepUp;
 typedef struct Mutation Mutation;
+typedef struct VerificationNotification VerificationNotification;
 
 typedef struct Collection {
         struct Collection *next;
@@ -147,6 +148,7 @@ typedef struct Manager {
         Session *sessions;
         Prompt *prompts;
         StepUp *stepups;
+        VerificationNotification *notifications;
         Mutation *mutations;
         sd_bus_message *authorized_mutation;
         uint64_t revision;
@@ -824,21 +826,44 @@ struct StepUp {
         size_t bulk_policy_index;
         bool bulk;
         bool verification_attempted;
+        unsigned verification_messages;
+        VerificationNotification *notification;
         uint64_t expires_usec;
 };
+
+struct VerificationNotification {
+        VerificationNotification *next;
+        StepUp *stepup;
+        sd_bus_slot *query;
+        sd_bus_slot *closed;
+        sd_bus_slot *owner_changed;
+        char *owner;
+        char *text;
+        uint32_t id;
+        uint32_t replaces_id;
+        uint32_t closed_ids[32];
+        unsigned n_closed_ids;
+        bool error;
+        bool started;
+        bool verified;
+};
+
+static void notification_finish(StepUp *su);
 
 static bool stepup_expired(StepUp *su) {
         return now_boottime_usec() >= su->expires_usec;
 }
 
 static bool stepup_limit_reached(Manager *manager, const char *owner) {
-        unsigned total = 0, owned = 0;
+        unsigned total = 0, owned = 0, notifications = 0;
 
         for (StepUp *su = manager->stepups; su; su = su->next) {
                 total++;
                 owned += owner && streq(su->owner, owner);
         }
-        return total >= 32 || owned >= 4;
+        for (VerificationNotification *n = manager->notifications; n; n = n->next)
+                notifications++;
+        return total >= 32 || owned >= 4 || notifications >= 32;
 }
 
 static void stepup_free(StepUp *su) {
@@ -846,6 +871,7 @@ static void stepup_free(StepUp *su) {
 
         if (!su)
                 return;
+        notification_finish(su);
         if (mgr)
                 for (StepUp **p = &mgr->stepups; *p; p = &(*p)->next)
                         if (*p == su) {
@@ -1061,6 +1087,7 @@ static void stepup_release(StepUp *su) {
 
 static int stepup_call_trustd(StepUp *su);
 static int stepup_call_verifyd(StepUp *su);
+static int stepup_start_verification(StepUp *su);
 
 static int stepup_select_bulk_policy(StepUp *su) {
         size_t i = su->bulk_policy_index;
@@ -1106,6 +1133,248 @@ static void stepup_policy_done(StepUp *su, bool allowed) {
         if (stepup_select_bulk_policy(su) < 0 ||
             stepup_call_trustd(su) < 0)
                 stepup_policy_done(su, false);
+}
+
+static void notification_close(VerificationNotification *notification) {
+        _cleanup_(sd_bus_message_unrefp) sd_bus_message *message = NULL;
+
+        if (notification->id && notification->owner &&
+            sd_bus_message_new_method_call(manager_instance->bus, &message, notification->owner,
+                                           "/org/freedesktop/Notifications", "org.freedesktop.Notifications",
+                                           "CloseNotification") >= 0 &&
+            sd_bus_message_append(message, "u", notification->id) >= 0 &&
+            sd_bus_message_set_expect_reply(message, false) >= 0)
+                (void) sd_bus_send(manager_instance->bus, message, NULL);
+        notification->id = 0;
+}
+
+static void notification_free(VerificationNotification *notification) {
+        if (!notification)
+                return;
+        if (notification->stepup)
+                notification->stepup->notification = NULL;
+        for (VerificationNotification **p = &manager_instance->notifications; *p; p = &(*p)->next)
+                if (*p == notification) {
+                        *p = notification->next;
+                        break;
+                }
+        notification_close(notification);
+        sd_bus_slot_unref(notification->query);
+        sd_bus_slot_unref(notification->closed);
+        sd_bus_slot_unref(notification->owner_changed);
+        free(notification->owner);
+        free(notification->text);
+        free(notification);
+}
+
+static void notification_finish(StepUp *su) {
+        VerificationNotification *notification = su->notification;
+
+        if (!notification)
+                return;
+        su->notification = NULL;
+        notification->stepup = NULL;
+        notification_close(notification);
+        if (!notification->query)
+                notification_free(notification);
+}
+
+static void log_presentation_failure(void) {
+        sd_journal_print(LOG_WARNING, "Failed to display verification message, denying secret release.");
+}
+
+static void notification_fail(VerificationNotification *notification) {
+        StepUp *su = notification->stepup;
+
+        if (su) {
+                if (su->verification_messages > 0 && (notification->text || notification->replaces_id))
+                        log_presentation_failure();
+                notification_finish(su);
+                su->vl = sd_varlink_unref(su->vl);
+                stepup_policy_done(su, false);
+        } else if (!notification->query)
+                notification_free(notification);
+}
+
+static int notification_send(VerificationNotification *notification);
+
+static void stepup_verified(StepUp *su) {
+        notification_finish(su);
+        su->phase = STEPUP_POLICY_AFTER_VERIFY;
+        su->grace_attempts = 0;
+        if (stepup_revalidate(su, NULL) != GATE_ALLOW || stepup_call_trustd(su) < 0)
+                stepup_policy_done(su, false);
+}
+
+static int on_notification_reply(sd_bus_message *message, void *userdata, sd_bus_error *error) {
+        VerificationNotification *notification = userdata;
+        StepUp *su = notification->stepup;
+        uint32_t id;
+
+        notification->query = sd_bus_slot_unref(notification->query);
+        if (sd_bus_message_is_method_error(message, NULL) ||
+            sd_bus_message_read(message, "u", &id) <= 0 || id == 0 ||
+            (notification->replaces_id && notification->replaces_id != id) ||
+            sd_bus_message_at_end(message, true) <= 0) {
+                notification_fail(notification);
+                return 0;
+        }
+        notification->id = id;
+        notification->replaces_id = 0;
+        for (unsigned i = 0; i < notification->n_closed_ids; i++)
+                if (notification->closed_ids[i] == id) {
+                        notification->id = 0;
+                        notification_fail(notification);
+                        return 0;
+                }
+        notification->n_closed_ids = 0;
+        if (!su) {
+                notification_free(notification);
+                return 0;
+        }
+        if (!notification->started) {
+                notification->started = true;
+                if (stepup_revalidate(su, NULL) != GATE_ALLOW || stepup_start_verification(su) < 0)
+                        notification_fail(notification);
+        } else if (notification->text) {
+                if (notification_send(notification) < 0)
+                        notification_fail(notification);
+        } else if (notification->verified)
+                stepup_verified(su);
+        return 0;
+}
+
+static int notification_send(VerificationNotification *notification) {
+        _cleanup_(sd_bus_message_unrefp) sd_bus_message *message = NULL;
+        uint64_t now = now_boottime_usec(), remaining;
+        int r;
+
+        if (!notification->stepup || now >= notification->stepup->expires_usec)
+                return -ETIMEDOUT;
+        if (notification->query)
+                return 0;
+        remaining = (notification->stepup->expires_usec - now) / 1000U;
+        notification->replaces_id = notification->id;
+        if ((r = sd_bus_message_new_method_call(manager_instance->bus, &message, notification->owner,
+                                                "/org/freedesktop/Notifications", "org.freedesktop.Notifications",
+                                                "Notify")) < 0 ||
+            (r = sd_bus_message_append(message, "susss", "platformd-secretd", notification->id,
+                                       "dialog-password", notification->text,
+                                       "Authentication is required to release a protected secret.")) < 0 ||
+            (r = sd_bus_message_append(message, "asa{sv}i", 0, 3,
+                                       "transient", "b", true,
+                                       "suppress-sound", "b", true,
+                                       "urgency", "y", notification->error ? 2 : 1,
+                                       (int32_t) (remaining > 610000U ? 610000U : remaining ?: 1))) < 0 ||
+            (r = sd_bus_call_async(manager_instance->bus, &notification->query, message,
+                                   on_notification_reply, notification, 2U * 1000000U)) < 0)
+                return r;
+        free(notification->text);
+        notification->text = NULL;
+        return 0;
+}
+
+static int on_notification_closed(sd_bus_message *message, void *userdata, sd_bus_error *error) {
+        VerificationNotification *notification = userdata;
+        uint32_t id, reason;
+
+        if (sd_bus_message_read(message, "uu", &id, &reason) <= 0 || id == 0)
+                return 0;
+        if (id == notification->id) {
+                notification->id = 0;
+                if (notification->stepup)
+                        notification_fail(notification);
+        } else if (!notification->started && notification->query && notification->stepup) {
+                for (unsigned i = 0; i < notification->n_closed_ids; i++)
+                        if (notification->closed_ids[i] == id)
+                                return 0;
+                if (notification->n_closed_ids >= sizeof notification->closed_ids / sizeof notification->closed_ids[0])
+                        notification_fail(notification);
+                else
+                        notification->closed_ids[notification->n_closed_ids++] = id;
+        }
+        return 0;
+}
+
+static int on_notification_owner_changed(sd_bus_message *message, void *userdata, sd_bus_error *error) {
+        VerificationNotification *notification = userdata;
+        const char *name, *old_owner, *new_owner;
+
+        if (sd_bus_message_read(message, "sss", &name, &old_owner, &new_owner) > 0 &&
+            streq(name, "org.freedesktop.Notifications") && notification->owner &&
+            streq(old_owner, notification->owner) && !streq(old_owner, new_owner))
+                notification_fail(notification);
+        return 0;
+}
+
+static int on_notification_match(sd_bus_message *message, void *userdata, sd_bus_error *error) {
+        if (sd_bus_message_is_method_error(message, NULL))
+                notification_fail(userdata);
+        return 0;
+}
+
+static int on_notification_owner(sd_bus_message *message, void *userdata, sd_bus_error *error) {
+        VerificationNotification *notification = userdata;
+        const char *owner;
+        int r;
+
+        notification->query = sd_bus_slot_unref(notification->query);
+        if (!notification->stepup) {
+                notification_free(notification);
+                return 0;
+        }
+        if (sd_bus_message_is_method_error(message, SD_BUS_ERROR_NAME_HAS_NO_OWNER)) {
+                StepUp *su = notification->stepup;
+
+                notification_free(notification);
+                if (stepup_revalidate(su, NULL) != GATE_ALLOW || stepup_start_verification(su) < 0)
+                        stepup_policy_done(su, false);
+                return 0;
+        }
+        if (sd_bus_message_is_method_error(message, NULL) ||
+            sd_bus_message_read(message, "s", &owner) <= 0 || owner[0] != ':' ||
+            !(notification->owner = strdup(owner))) {
+                notification_fail(notification);
+                return 0;
+        }
+        r = sd_bus_match_signal_async(manager_instance->bus, &notification->closed, owner,
+                                       "/org/freedesktop/Notifications", "org.freedesktop.Notifications",
+                                       "NotificationClosed", on_notification_closed,
+                                       on_notification_match, notification);
+        if (r < 0 || notification_send(notification) < 0)
+                notification_fail(notification);
+        return 0;
+}
+
+static int stepup_call_verifyd(StepUp *su) {
+        _cleanup_(sd_bus_message_unrefp) sd_bus_message *message = NULL;
+        VerificationNotification *notification;
+        int r;
+
+        if (su->verification_attempted)
+                return -EALREADY;
+        su->verification_attempted = true;
+        notification = calloc(1, sizeof *notification);
+        if (!notification)
+                return -ENOMEM;
+        notification->stepup = su;
+        notification->next = manager_instance->notifications;
+        manager_instance->notifications = notification;
+        su->notification = notification;
+        notification->text = strdup("User verification required");
+        if (!notification->text)
+                return -ENOMEM;
+        if ((r = sd_bus_match_signal_async(manager_instance->bus, &notification->owner_changed,
+                                           "org.freedesktop.DBus", "/org/freedesktop/DBus",
+                                           "org.freedesktop.DBus", "NameOwnerChanged",
+                                           on_notification_owner_changed, on_notification_match, notification)) < 0 ||
+            (r = sd_bus_message_new_method_call(manager_instance->bus, &message, "org.freedesktop.DBus",
+                                                "/org/freedesktop/DBus", "org.freedesktop.DBus",
+                                                "GetNameOwner")) < 0 ||
+            (r = sd_bus_message_append(message, "s", "org.freedesktop.Notifications")) < 0)
+                return r;
+        return sd_bus_call_async(manager_instance->bus, &notification->query, message,
+                                  on_notification_owner, notification, 2U * 1000000U);
 }
 
 static int stepup_retry(sd_event_source *source, uint64_t usec, void *userdata) {
@@ -1195,15 +1464,53 @@ static int on_verifyd_reply(
                 void *userdata) {
 
         StepUp *su = userdata;
-        sd_json_variant *verified, *method, *realtime;
+        sd_json_variant *verified, *method, *realtime, *message, *result;
         GateResult gate;
 
-        su->vl = sd_varlink_unref(su->vl);
         gate = stepup_revalidate(su, NULL);
         if (gate != GATE_ALLOW) {
                 stepup_fail(su, gate);
                 return 0;
         }
+        message = sd_json_variant_by_key(parameters, "message");
+        result = sd_json_variant_by_key(parameters, "result");
+        if (!error_id && (flags & SD_VARLINK_REPLY_CONTINUES)) {
+                sd_json_variant *style = sd_json_variant_by_key(message, "style");
+                sd_json_variant *text = sd_json_variant_by_key(message, "text");
+                const char *s = sd_json_variant_string(text);
+                bool valid = sd_json_variant_is_object(message) &&
+                             (!result || sd_json_variant_is_null(result)) &&
+                             sd_json_variant_is_string(style) && sd_json_variant_is_string(text) &&
+                             (streq(sd_json_variant_string(style), "info") ||
+                              streq(sd_json_variant_string(style), "error")) &&
+                             s && strlen(s) <= 1024 && ++su->verification_messages <= 32;
+
+                for (const unsigned char *p = (const unsigned char *) s; valid && *p; p++)
+                        if (*p < 0x20 || *p == 0x7f)
+                                valid = false;
+                if (!valid || !su->notification) {
+                        if (valid)
+                                log_presentation_failure();
+                        stepup_fail(su, GATE_TRUSTD);
+                        return 0;
+                }
+                free(su->notification->text);
+                su->notification->text = strdup(s);
+                su->notification->error = streq(sd_json_variant_string(style), "error");
+                if (!su->notification->text || notification_send(su->notification) < 0) {
+                        log_presentation_failure();
+                        stepup_fail(su, GATE_TRUSTD);
+                }
+                return 0;
+        }
+        su->vl = sd_varlink_unref(su->vl);
+        if ((flags & SD_VARLINK_REPLY_CONTINUES) ||
+            !sd_json_variant_is_object(result) || (message && !sd_json_variant_is_null(message))) {
+                notification_finish(su);
+                stepup_policy_done(su, false);
+                return 0;
+        }
+        parameters = result;
         verified = parameters ? sd_json_variant_by_key(parameters, "verified") : NULL;
         method = parameters ? sd_json_variant_by_key(parameters, "method") : NULL;
         realtime = parameters ? sd_json_variant_by_key(parameters, "realtimeUSec") : NULL;
@@ -1213,14 +1520,15 @@ static int on_verifyd_reply(
             !streq(sd_json_variant_string(method), "platformd-verify") ||
             !realtime || !sd_json_variant_is_unsigned(realtime) ||
             sd_json_variant_unsigned(realtime) == 0) {
+                notification_finish(su);
                 stepup_policy_done(su, false);
                 return 0;
         }
 
-        su->phase = STEPUP_POLICY_AFTER_VERIFY;
-        su->grace_attempts = 0;
-        if (stepup_call_trustd(su) < 0)
-                stepup_policy_done(su, false);
+        if (su->notification && su->notification->query)
+                su->notification->verified = true;
+        else
+                stepup_verified(su);
         return 0;
 }
 
@@ -1260,15 +1568,12 @@ static int stepup_call_trustd(StepUp *su) {
         return 0;
 }
 
-static int stepup_call_verifyd(StepUp *su) {
+static int stepup_start_verification(StepUp *su) {
         _cleanup_(sd_json_variant_unrefp) sd_json_variant *parameters = NULL;
         const char *socket = getenv("PLATFORMD_VERIFY_SOCKET");
         const char *reason;
         int r;
 
-        if (su->verification_attempted)
-                return -EALREADY;
-        su->verification_attempted = true;
         memset(su->bulk_allowed, 0, sizeof su->bulk_allowed);
         su->vl = sd_varlink_unref(su->vl);
         r = sd_varlink_connect_address(
@@ -1295,9 +1600,9 @@ static int stepup_call_verifyd(StepUp *su) {
                              SD_JSON_BUILD_PAIR(
                                              "reason",
                                              SD_JSON_BUILD_STRING(reason)))) < 0 ||
-            (r = sd_varlink_invoke(
+            (r = sd_varlink_observe(
                              su->vl,
-                             "io.platformd.Verify.VerifyUser",
+                             "io.platformd.Verify.VerifyUserWithMessages",
                              parameters)) < 0)
                 return r;
         return 0;
@@ -4607,6 +4912,8 @@ static void manager_clear(Manager *manager) {
                 mutation_free(manager->mutations);
         while (manager->stepups)
                 stepup_free(manager->stepups);
+        while (manager->notifications)
+                notification_free(manager->notifications);
         while (manager->prompts)
                 prompt_free(manager, manager->prompts);
         while (manager->sessions)

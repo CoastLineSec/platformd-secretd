@@ -67,7 +67,7 @@ for caller in remote local none error inactive; do
     esac
     "$client" caller "$expected"
     stats=$(varlinkctl call "$case_dir/runtime/trust.sock" io.platformd.Test.GetStats '{}')
-    for field in "trustCalls:$trust_calls" verifyCalls:0; do
+    for field in "trustCalls:$trust_calls" verifyCalls:0 notifications:0; do
         if ! printf '%s\n' "$stats" | grep -F "\"${field%:*}\":${field#*:}," >/dev/null; then
             printf 'FAIL: unexpected calls for %s: %s\n' "$caller" "$stats" >&2
             exit 1

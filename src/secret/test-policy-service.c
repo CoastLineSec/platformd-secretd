@@ -28,6 +28,7 @@ typedef struct PendingReply {
         char *policy;
         char *session;
         bool polkit;
+        bool messages;
 } PendingReply;
 
 struct Fake {
@@ -39,6 +40,9 @@ struct Fake {
         unsigned verify_calls;
         unsigned polkit_calls;
         unsigned cancel_calls;
+        unsigned notifications;
+        unsigned notification_closes;
+        unsigned notification_messages;
         uint64_t bulk_expiration;
         PendingReply *pending;
 };
@@ -195,7 +199,12 @@ static int evaluate_policy(
                 satisfied = true;
         } else if (streq(fake->mode, "stale-then-success") ||
                  streq(fake->mode, "verify-delay") ||
-                 streq(fake->mode, "verify-malformed"))
+                 streq(fake->mode, "verify-malformed") ||
+                 streq(fake->mode, "no-notifications") ||
+                 streq(fake->mode, "agent-only") ||
+                 streq(fake->mode, "presentation-timeout") ||
+                 strncmp(fake->mode, "message-", 8) == 0 ||
+                 strncmp(fake->mode, "notification-", 13) == 0)
                 satisfied = fake->trust_calls > 1;
         else if (streq(fake->mode, "stale-delayed"))
                 satisfied = fake->trust_calls > 4;
@@ -214,16 +223,26 @@ static int evaluate_policy(
                                 : reason);
 }
 
+static int reply_verified(sd_varlink *link, bool verified, bool messages) {
+        _cleanup_(sd_json_variant_unrefp) sd_json_variant *result = NULL;
+        int r;
+
+        r = sd_json_buildo(&result,
+                          SD_JSON_BUILD_PAIR("verified", SD_JSON_BUILD_BOOLEAN(verified)),
+                          SD_JSON_BUILD_PAIR("method", SD_JSON_BUILD_STRING("platformd-verify")),
+                          SD_JSON_BUILD_PAIR("realtimeUSec", SD_JSON_BUILD_UNSIGNED(1)));
+        if (r < 0)
+                return r;
+        if (messages)
+                return sd_varlink_replybo(link, SD_JSON_BUILD_PAIR("result", SD_JSON_BUILD_VARIANT(result)));
+        return sd_varlink_reply(link, result);
+}
+
 static int delayed_verify(sd_event_source *source, uint64_t usec, void *userdata) {
         PendingReply *pending = userdata;
 
         pending->timer = sd_event_source_unref(pending->timer);
-        (void) sd_varlink_replybo(
-                        pending->link,
-                        SD_JSON_BUILD_PAIR("verified", SD_JSON_BUILD_BOOLEAN(
-                                        !streq(pending->fake->mode, "verify-delay-decline"))),
-                        SD_JSON_BUILD_PAIR("method", SD_JSON_BUILD_STRING("platformd-verify")),
-                        SD_JSON_BUILD_PAIR("realtimeUSec", SD_JSON_BUILD_UNSIGNED(1)));
+        (void) reply_verified(pending->link, !streq(pending->fake->mode, "verify-delay-decline"), pending->messages);
         pending_free(pending);
         return 0;
 }
@@ -243,11 +262,24 @@ static int verify_user(
                 return sd_varlink_replybo(
                                 link,
                                 SD_JSON_BUILD_PAIR("verified", SD_JSON_BUILD_BOOLEAN(true)));
-        if (streq(fake->mode, "verify-delay") || streq(fake->mode, "verify-delay-decline")) {
+        if ((flags & SD_VARLINK_METHOD_MORE) && !streq(fake->mode, "agent-only")) {
+                if (streq(fake->mode, "message-malformed"))
+                        return sd_varlink_notifybo(link, SD_JSON_BUILD_PAIR("message", SD_JSON_BUILD_OBJECT(
+                                        SD_JSON_BUILD_PAIR("style", SD_JSON_BUILD_STRING("info")),
+                                        SD_JSON_BUILD_PAIR("text", SD_JSON_BUILD_STRING("invalid\nmessage")))));
+                for (unsigned i = 0; i < (streq(fake->mode, "message-overflow") ? 33U : 1U); i++)
+                        if (sd_varlink_notifybo(link, SD_JSON_BUILD_PAIR("message", SD_JSON_BUILD_OBJECT(
+                                        SD_JSON_BUILD_PAIR("style", SD_JSON_BUILD_STRING("info")),
+                                        SD_JSON_BUILD_PAIR("text", SD_JSON_BUILD_STRING("Scan the enrolled finger <&>"))))) < 0)
+                                return -EIO;
+        }
+        if (streq(fake->mode, "verify-delay") || streq(fake->mode, "verify-delay-decline") ||
+            strncmp(fake->mode, "message-", 8) == 0 || strncmp(fake->mode, "notification-", 13) == 0) {
                 PendingReply *pending = calloc(1, sizeof *pending);
                 if (!pending)
                         return -ENOMEM;
                 pending->fake = fake;
+                pending->messages = flags & SD_VARLINK_METHOD_MORE;
                 pending->link = sd_varlink_ref(link);
                 pending->next = fake->pending;
                 fake->pending = pending;
@@ -264,14 +296,8 @@ static int verify_user(
                 }
                 return 1;
         }
-        return sd_varlink_replybo(
-                        link,
-                        SD_JSON_BUILD_PAIR(
-                                        "verified",
-                                        SD_JSON_BUILD_BOOLEAN(!streq(fake->mode, "verify-decline") &&
-                                                              !streq(fake->mode, "bulk-expiry"))),
-                        SD_JSON_BUILD_PAIR("method", SD_JSON_BUILD_STRING("platformd-verify")),
-                        SD_JSON_BUILD_PAIR("realtimeUSec", SD_JSON_BUILD_UNSIGNED(1)));
+        return reply_verified(link, !streq(fake->mode, "verify-decline") && !streq(fake->mode, "bulk-expiry"),
+                              flags & SD_VARLINK_METHOD_MORE);
 }
 
 static int get_stats(
@@ -297,7 +323,10 @@ static int get_stats(
                                         SD_JSON_BUILD_UNSIGNED(fake->polkit_calls)),
                         SD_JSON_BUILD_PAIR(
                                         "cancelCalls",
-                                        SD_JSON_BUILD_UNSIGNED(fake->cancel_calls)));
+                                        SD_JSON_BUILD_UNSIGNED(fake->cancel_calls)),
+                        SD_JSON_BUILD_PAIR("notifications", SD_JSON_BUILD_UNSIGNED(fake->notifications)),
+                        SD_JSON_BUILD_PAIR("notificationCloses", SD_JSON_BUILD_UNSIGNED(fake->notification_closes)),
+                        SD_JSON_BUILD_PAIR("notificationMessages", SD_JSON_BUILD_UNSIGNED(fake->notification_messages)));
 }
 
 static int delayed_polkit(sd_event_source *source, uint64_t usec, void *userdata) {
@@ -405,6 +434,60 @@ static const sd_bus_vtable polkit_vtable[] = {
         SD_BUS_VTABLE_END
 };
 
+static int notify(sd_bus_message *message, void *userdata, sd_bus_error *error) {
+        Fake *fake = userdata;
+        const char *app, *icon, *summary, *body;
+        uint32_t id;
+        int r;
+
+        r = sd_bus_message_read(message, "susss", &app, &id, &icon, &summary, &body);
+        if (r <= 0)
+                return -EINVAL;
+        if (!streq(app, "platformd-secretd") || !streq(body, "Authentication is required to release a protected secret."))
+                return -EINVAL;
+        fake->notifications++;
+        if (streq(summary, "Scan the enrolled finger <&>"))
+                fake->notification_messages++;
+        if (streq(fake->mode, "notification-error"))
+                return sd_bus_error_set(error, SD_BUS_ERROR_FAILED, "Notification unavailable");
+        if (streq(fake->mode, "presentation-timeout") && id != 0)
+                return 1;
+        if (streq(fake->mode, "notification-zero"))
+                return sd_bus_reply_method_return(message, "u", 0U);
+        if (streq(fake->mode, "notification-wrong-id") && id != 0)
+                return sd_bus_reply_method_return(message, "u", 43U);
+        if (streq(fake->mode, "notification-early-close"))
+                (void) sd_bus_emit_signal(fake->bus, "/org/freedesktop/Notifications", "org.freedesktop.Notifications",
+                                          "NotificationClosed", "uu", 42U, 2U);
+        if (streq(fake->mode, "notification-early-loss"))
+                (void) sd_bus_release_name(fake->bus, "org.freedesktop.Notifications");
+        r = sd_bus_reply_method_return(message, "u", 42U);
+        if (streq(fake->mode, "notification-dismiss") && fake->notifications > 1)
+                (void) sd_bus_emit_signal(fake->bus, "/org/freedesktop/Notifications", "org.freedesktop.Notifications",
+                                          "NotificationClosed", "uu", 42U, 2U);
+        if (streq(fake->mode, "notification-disappear") && fake->notifications > 1)
+                (void) sd_bus_release_name(fake->bus, "org.freedesktop.Notifications");
+        return r;
+}
+
+static int close_notification(sd_bus_message *message, void *userdata, sd_bus_error *error) {
+        Fake *fake = userdata;
+        uint32_t id;
+
+        if (sd_bus_message_read(message, "u", &id) <= 0 || id != 42U)
+                return -EINVAL;
+        fake->notification_closes++;
+        return sd_bus_reply_method_return(message, "");
+}
+
+static const sd_bus_vtable notification_vtable[] = {
+        SD_BUS_VTABLE_START(0),
+        SD_BUS_METHOD("Notify", "susssasa{sv}i", "u", notify, SD_BUS_VTABLE_UNPRIVILEGED),
+        SD_BUS_METHOD("CloseNotification", "u", "", close_notification, SD_BUS_VTABLE_UNPRIVILEGED),
+        SD_BUS_SIGNAL("NotificationClosed", "uu", 0),
+        SD_BUS_VTABLE_END,
+};
+
 int main(int argc, char **argv) {
         _cleanup_(sd_event_unrefp) sd_event *event = NULL;
         _cleanup_(sd_varlink_server_unrefp) sd_varlink_server *server = NULL;
@@ -437,6 +520,8 @@ int main(int argc, char **argv) {
                              server,
                              "io.platformd.Verify.VerifyUser",
                              verify_user)) < 0 ||
+            (!streq(fake.mode, "verify-legacy") &&
+             (r = sd_varlink_server_bind_method(server, "io.platformd.Verify.VerifyUserWithMessages", verify_user)) < 0) ||
             (r = sd_varlink_server_bind_method(
                              server,
                              "io.platformd.Test.GetStats",
@@ -451,16 +536,23 @@ int main(int argc, char **argv) {
         if ((r = sd_varlink_server_attach_event(server, event, SD_EVENT_PRIORITY_NORMAL)) < 0)
                 return EXIT_FAILURE;
 
+        if ((r = sd_bus_open_user(&bus)) < 0 ||
+            (r = sd_bus_attach_event(bus, event, SD_EVENT_PRIORITY_NORMAL)) < 0)
+                return EXIT_FAILURE;
+        fake.bus = bus;
+        if (!streq(fake.mode, "no-notifications") && !streq(fake.mode, "agent-only") &&
+            ((r = sd_bus_add_object_vtable(bus, NULL, "/org/freedesktop/Notifications", "org.freedesktop.Notifications",
+                                           notification_vtable, &fake)) < 0 ||
+             (r = sd_bus_request_name(bus, "org.freedesktop.Notifications", 0)) < 0))
+                return EXIT_FAILURE;
         if (streq(fake.mode, "polkit-delay")) {
-                if ((r = sd_bus_open_user(&bus)) < 0 ||
-                    (r = sd_bus_add_object_vtable(
+                if ((r = sd_bus_add_object_vtable(
                                      bus,
                                      NULL,
                                      "/org/freedesktop/PolicyKit1/Authority",
                                      "org.freedesktop.PolicyKit1.Authority",
                                      polkit_vtable,
                                      &fake)) < 0 ||
-                    (r = sd_bus_attach_event(bus, event, SD_EVENT_PRIORITY_NORMAL)) < 0 ||
                     (r = sd_bus_request_name(bus, "org.freedesktop.PolicyKit1", 0)) < 0)
                         return EXIT_FAILURE;
                 fake.bus = bus;

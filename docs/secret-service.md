@@ -196,6 +196,31 @@ platformd-secretd does not create or cache verification freshness. trustd is the
 only freshness authority. verifyd performs authentication and reports a
 successful verification event to trustd.
 
+Interactive verification uses `VerifyUserWithMessages`. The daemon displays
+PAM informational and error messages through `org.freedesktop.Notifications`.
+If a notification server is running, verification starts after the server
+accepts an initial notification. Without a server, verification starts
+without a notification. A PAM stack that requests input only through a
+password agent does not require a notification server. If an informational
+or error message cannot be displayed, the read is denied.
+Older verifyd implementations without this method
+cannot perform interactive step-up. Already-satisfied policies do not require
+notification support.
+
+Notifications contain a fixed secret-release reason and PAM module text, not
+item labels, attributes, secret values, or authentication responses. Text is
+bounded and displayed as a plain summary. Notifications are replaced as messages
+arrive and withdrawn when the request ends. Dismissal, expiration, or loss of
+the notification server cancels verification. Notification calls have a
+two-second timeout and remain bound to the same server connection.
+
+The notification interface is per-user, not per-session. Server acceptance
+does not prove visibility; desktop notification settings may suppress display.
+Transient and expiration hints are advisory. Notifications do not establish a
+trusted display path and never collect input. Passwords and PINs continue to
+use verifyd's systemd password interface. Verification through `verifyctl`
+remains available when desktop notifications are unavailable.
+
 For a bulk read containing both item policies, `local-trusted-session` is
 evaluated first. It includes the requirements of `fresh-user-verification`, so
 a successful result permits both groups of items. Otherwise, the weaker policy
