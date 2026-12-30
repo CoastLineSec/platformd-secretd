@@ -11,6 +11,7 @@
 #define SECRETS_NAME "org.freedesktop.secrets"
 #define SECRETS_PATH "/org/freedesktop/secrets"
 #define COLLECTION_PATH "/org/freedesktop/secrets/collection/default"
+#define ERROR_LOCKED "org.freedesktop.Secret.Error.IsLocked"
 
 static int new_method(sd_bus *bus, sd_bus_message **ret, const char *path,
                       const char *interface, const char *member) {
@@ -281,6 +282,10 @@ static int test_bulk(sd_bus *bus, bool reverse, const char *expected) {
         r = sd_bus_call_method(bus, SECRETS_NAME, SECRETS_PATH, "org.freedesktop.Secret.Service",
                                "GetSecrets", &error, &reply, "aoo", 3,
                                reverse ? trusted : fresh, reverse ? fresh : trusted, ordinary, session);
+        if (strcmp(expected, "denied") == 0) {
+                r = r < 0 && sd_bus_error_has_name(&error, ERROR_LOCKED) ? 0 : -EBADMSG;
+                goto finish;
+        }
         if (r < 0 || (r = sd_bus_message_enter_container(reply, 'a', "{o(oayays)}")) < 0)
                 goto finish;
         while ((r = sd_bus_message_enter_container(reply, 'e', "o(oayays)")) > 0) {
@@ -333,6 +338,60 @@ finish:
         return r;
 }
 
+static int test_caller(sd_bus *bus, bool allow) {
+        sd_bus_error error = SD_BUS_ERROR_NULL;
+        sd_bus_message *reply = NULL;
+        char *session = NULL, *item = NULL, *label = NULL;
+        const void *value;
+        size_t size;
+        int r;
+
+        if ((r = open_plain_session(bus, &session)) < 0 ||
+            (r = create_item(bus, session, "platformd.policy", "trusted-platform", &item, NULL)) < 0)
+                goto finish;
+
+        if (allow) {
+                r = sd_bus_call_method(bus, SECRETS_NAME, item, "org.freedesktop.Secret.Item",
+                                       "GetSecret", &error, &reply, "o", session);
+                if (r < 0)
+                        goto finish;
+                if (sd_bus_message_enter_container(reply, 'r', "oayays") <= 0 ||
+                    sd_bus_message_skip(reply, "oay") <= 0 ||
+                    sd_bus_message_read_array(reply, 'y', &value, &size) <= 0 ||
+                    size != strlen("test-secret") || memcmp(value, "test-secret", size) != 0) {
+                        r = -EBADMSG;
+                        goto finish;
+                }
+        } else if ((r = get_secret(bus, item, session, ERROR_LOCKED)) < 0)
+                goto finish;
+
+        r = sd_bus_set_property(bus, SECRETS_NAME, item, "org.freedesktop.Secret.Item",
+                                "Label", &error, "s", "changed");
+        if (allow ? r < 0 : r >= 0 || !sd_bus_error_has_name(&error, ERROR_LOCKED)) {
+                r = -EBADMSG;
+                goto finish;
+        }
+        sd_bus_error_free(&error);
+        r = sd_bus_get_property_string(bus, SECRETS_NAME, item, "org.freedesktop.Secret.Item",
+                                       "Label", &error, &label);
+        if (r < 0)
+                goto finish;
+        if (strcmp(label, allow ? "changed" : "") != 0) {
+                r = -EBADMSG;
+                goto finish;
+        }
+        r = test_bulk(bus, false, allow ? "both" : "denied");
+finish:
+        if (r < 0)
+                fprintf(stderr, "Caller session test failed: %s\n", error.message ?: strerror(-r));
+        sd_bus_error_free(&error);
+        sd_bus_message_unref(reply);
+        free(label);
+        free(item);
+        free(session);
+        return r;
+}
+
 int main(int argc, char **argv) {
         sd_bus *owner = NULL, *other = NULL;
         char *session = NULL, *orphan = NULL, *prompt = NULL, *item = NULL;
@@ -350,6 +409,10 @@ int main(int argc, char **argv) {
         }
         if (argc == 4 && strcmp(argv[1], "bulk") == 0) {
                 r = test_bulk(owner, strcmp(argv[3], "reverse") == 0, argv[2]);
+                goto finish;
+        }
+        if (argc == 3 && strcmp(argv[1], "caller") == 0) {
+                r = test_caller(owner, strcmp(argv[2], "allow") == 0);
                 goto finish;
         }
 

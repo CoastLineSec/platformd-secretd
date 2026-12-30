@@ -22,8 +22,12 @@ secretd_test = executable(
         'vault.c',
         'policy.c',
         'test-session.c',
+        'test-caller.c',
         c_args : ['-DSECRETD_TESTING'],
-        link_args : '-Wl,--wrap=sd_uid_get_display',
+        link_args : ['-Wl,--wrap=sd_uid_get_display', '-Wl,--wrap=sd_pid_get_session',
+                     '-Wl,--wrap=sd_uid_get_sessions', '-Wl,--wrap=sd_session_get_uid',
+                     '-Wl,--wrap=sd_session_is_active', '-Wl,--wrap=sd_session_is_remote',
+                     '-Wl,--wrap=sd_session_get_class'],
         dependencies : [libsystemd, libcrypto],
 )
 

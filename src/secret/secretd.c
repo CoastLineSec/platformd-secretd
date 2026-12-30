@@ -626,7 +626,7 @@ static int session_eligible(sd_bus *system_bus, const char *session, uid_t uid) 
 
 static int caller_session(sd_bus_message *message, char **ret, uid_t *ret_uid) {
         _cleanup_(sd_bus_creds_unrefp) sd_bus_creds *creds = NULL;
-        _cleanup_free_ char *preferred = NULL;
+        _cleanup_free_ char *session = NULL;
         char **sessions = NULL;
         pid_t pid;
         uid_t uid;
@@ -656,14 +656,19 @@ static int caller_session(sd_bus_message *message, char **ret, uid_t *ret_uid) {
         }
 #endif
 
-        if (sd_pid_get_session(pid, &preferred) >= 0 &&
-            session_eligible(NULL, preferred, uid) > 0) {
-                *ret = preferred;
-                preferred = NULL;
+        r = sd_pid_get_session(pid, &session);
+        if (r >= 0) {
+                if (session_eligible(NULL, session, uid) <= 0)
+                        return -EACCES;
+
+                *ret = session;
+                session = NULL;
                 if (ret_uid)
                         *ret_uid = uid;
                 return 0;
         }
+        if (r != -ENODATA)
+                return r;
 
         n = sd_uid_get_sessions(uid, 1, &sessions);
         if (n < 0)
@@ -691,8 +696,7 @@ static int caller_session(sd_bus_message *message, char **ret, uid_t *ret_uid) {
         }
         if (ret_uid)
                 *ret_uid = uid;
-        r = 0;
-        return r;
+        return 0;
 }
 
 static const char *trust_policy_name(const char *item_policy) {

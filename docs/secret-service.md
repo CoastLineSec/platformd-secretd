@@ -166,10 +166,19 @@ For a protected read, the daemon:
 6. evaluates the same trustd policy again after successful verification
 7. validates all release conditions again before replying
 
-The selected logind session must belong to the caller UID, be active, local,
-unlocked, and use an eligible user session class. The caller process session is
-preferred. If that session is not eligible, exactly one eligible session for the
-UID must exist. Ambiguous selection fails closed.
+Protected reads, including bulk reads, and protected mutations use the
+calling process's logind session. It must belong to the caller's UID, be
+active and local, and have an eligible user session class. An ineligible
+session is never replaced by another session. Release also requires an
+unlocked session.
+
+Only if logind reports that the process has no session (`-ENODATA`) does
+the daemon select the sole eligible session for the UID. Other lookup
+errors, no eligible session, and ambiguous selection deny the operation.
+
+Processes started by the shared user service manager may have no session,
+regardless of where the request originated. Locality is a property of the
+selected session, not proof of the caller's location.
 
 The trustd request has a two-second timeout. A verifyd request has a 610-second
 timeout. After verifyd reports success, trustd may be queried for up to two
