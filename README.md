@@ -30,7 +30,8 @@ and retrieve secrets.
 - Meson 1.1 or newer
 - libsecret for tests
 - polkit for interactive collection unlock
-- platformd-trustd and platformd-verifyd for protected items
+- platformd-trustd for protected items
+- platformd-verifyd 0.1.4 or newer for reads that require user verification
 - a desktop notification service to display PAM informational and error messages
 
 ## Building
