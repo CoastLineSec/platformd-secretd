@@ -1,5 +1,5 @@
 project('platformd', 'c',
-        version : '0.1.8',
+        version : '0.1.9',
         license : 'LGPL-2.1-or-later',
         meson_version : '>= 1.1',
         default_options : [

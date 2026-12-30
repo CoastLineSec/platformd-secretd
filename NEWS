@@ -1,6 +1,44 @@
 platformd-secretd NEWS
 ======================
 
+CHANGES WITH 0.1.9:
+
+        * platformd-secretd now uses the caller's own logind session when
+          checking an item's release policy. Previously, a caller in a
+          remote session could read or modify a protected item through a
+          local session of the same user if the policy was satisfied there.
+
+          If the caller's session is ineligible, the operation is now
+          refused. This also applies to bulk reads. For callers without
+          a session, e.g. user services, exactly one eligible session
+          must exist for the user. Other session lookup errors cause the
+          operation to fail.
+
+        * For reads requiring user verification, platformd-secretd now
+          calls VerifyUserWithMessages() instead of VerifyUser(). This
+          requires platformd-verifyd 0.1.4 or newer. Unprotected items
+          and reads for which the policy is already satisfied do not
+          require platformd-verifyd.
+
+          PAM informational and error messages are now sent as desktop
+          notifications. If a notification server is running, it must
+          accept the initial notification before verification starts.
+          The read is denied if the service cannot determine whether a
+          server is running or cannot deliver a message. Dismissal or
+          expiry of the notification or loss of the server cancels
+          verification.
+
+          Password and PIN prompts still use systemd password agents.
+          No notification server is required for these prompts alone.
+
+        * platformd-secretd now retries setting up the logind session
+          monitor after a failure, with a delay increasing from one to
+          30 seconds. Restarting the service is no longer necessary.
+          The session collection is cleared and remains unavailable
+          until monitoring is restored and an eligible login session is
+          found. Discarded items are not restored. Persistent collections
+          are not cleared. The on-disk format is unchanged.
+
 CHANGES WITH 0.1.8:
 
         * platformd-secretd now accepts --require-vault-key. If this option
